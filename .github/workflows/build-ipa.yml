@@ -1,0 +1,93 @@
+name: Build Goose iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-ipa.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (iOS arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Strip HealthKit entitlement for free Apple ID sideloading
+        run: |
+          cat > GooseSwift/GooseSwift.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict/>
+          </plist>
+          EOF
+
+      - name: Build Goose Rust core for iOS
+        env:
+          PLATFORM_NAME: iphoneos
+          CURRENT_ARCH: arm64
+          CONFIGURATION: Release
+          GOOSE_RUST_RELEASE: "1"
+          IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        run: |
+          rustc --version
+          chmod +x Scripts/build_ios_rust.sh
+          bash Scripts/build_ios_rust.sh
+          ls -lh Rust/iphoneos/libgoose_core.a
+
+      - name: Build GooseSwift (unsigned)
+        env:
+          GOOSE_SKIP_RUST_CORE_BUILD: "1"
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcodebuild \
+            -project GooseSwift.xcodeproj \
+            -target GooseSwift \
+            -configuration Release \
+            -sdk iphoneos \
+            SYMROOT="$PWD/build/sym" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package IPA files
+        run: |
+          APP_PATH="$(find build -name 'GooseSwift.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "GooseSwift.app not found!"
+            exit 1
+          fi
+          echo "Found app at: $APP_PATH"
+
+          mkdir -p dist/free-sideload/Payload
+          cp -R "$APP_PATH" dist/free-sideload/Payload/GooseSwift.app
+          rm -rf dist/free-sideload/Payload/GooseSwift.app/PlugIns
+          rm -rf dist/free-sideload/Payload/GooseSwift.app/_CodeSignature
+          (cd dist/free-sideload && zip -qr ../GooseSwift-free-sideload.ipa Payload)
+
+          mkdir -p dist/with-widget/Payload
+          cp -R "$APP_PATH" dist/with-widget/Payload/GooseSwift.app
+          rm -rf dist/with-widget/Payload/GooseSwift.app/_CodeSignature
+          (cd dist/with-widget && zip -qr ../GooseSwift-with-live-activity.ipa Payload)
+
+          ls -lh dist/*.ipa
+
+      - name: Upload IPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GooseSwift-iOS-IPAs
+          path: dist/*.ipa
